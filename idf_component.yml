@@ -10,5 +10,7 @@ dependencies:
     version: ">=5.1.0"
 
   ## Matter (Project CHIP) component — provides esp_matter.h and all CHIP SDK headers
+  ## Pinned to the version this code was written for: 1.6 no longer compiles, and
+  ## 1.4.2-1.5.1 conflict with the esp_rainmaker version Arduino 3.3.7 requires
   espressif/esp_matter:
-    version: ">=1.3.0"
+    version: "==1.4.0"
