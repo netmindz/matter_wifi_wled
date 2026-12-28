@@ -89,6 +89,7 @@ class TestBridgeStatus:
             qr = bridge_status["qrPayload"]
             assert isinstance(qr, str)
             assert qr.startswith("MT:")
+            assert len(qr) == 22  # "MT:" and 11 bytes in base38
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -121,7 +122,7 @@ class TestBridgeConfig:
 
     def test_light_type_is_valid(self, bridge_config):
         for i, light in enumerate(bridge_config["lights"]):
-            assert light["type"] in ("RGB", "RGBW"), \
+            assert light["type"] in ("RGB", "RGBW", "RGBCCT"), \
                 f"Light {i} has invalid type '{light['type']}'"
 
     def test_light_port_is_valid(self, bridge_config):

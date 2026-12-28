@@ -622,32 +622,33 @@ static void syncToMatter() {
 static void buildQRPayload(char *out, size_t outLen) {
   static const char kBase38[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-.";
 
-  const uint16_t vendor_id   = 0xFFF1;
-  const uint16_t product_id  = 0x8000;
-  const uint8_t  flow        = 0;
-  const uint16_t rendezvous  = 4; // OnNetwork
+  // Field order and sizes: Matter Core Specification, 5.1.3 "QR Code".
+  uint8_t buf[11] = {};
+  int bit = 0;
+  auto put = [&](uint32_t value, int bits) {
+    for (int i = 0; i < bits; i++, bit++) {
+      if ((value >> i) & 1) buf[bit / 8] |= 1 << (bit % 8);
+    }
+  };
+  put(0, 3);                // version
+  put(0xFFF1, 16);          // vendor ID
+  put(0x8000, 16);          // product ID
+  put(0, 2);                // standard commissioning flow
+  put(4, 8);                // can be found on the network (not over Bluetooth)
+  put(mDiscriminator, 12);
+  put(mPasscode, 27);       // the last 4 bits are padding
 
-  uint8_t buf[12] = {};
-  uint64_t lo = 0, hi = 0;
-  lo |= ((uint64_t)(vendor_id)  & 0xFFFF) << 3;
-  lo |= ((uint64_t)(product_id) & 0xFFFF) << 19;
-  lo |= ((uint64_t)(flow)       & 0x3)    << 35;
-  lo |= ((uint64_t)(rendezvous) & 0xFFF)  << 37;
-  lo |= ((uint64_t)(mDiscriminator & 0xFFF)) << 49;
-  lo |= ((uint64_t)(mPasscode & 0x7)) << 61;
-  hi  = (uint64_t)(mPasscode >> 3) & 0xFFFFFF;
-  for (int i = 0; i < 8; i++) buf[i] = (lo >> (8*i)) & 0xFF;
-  for (int i = 0; i < 3; i++) buf[8+i] = (hi >> (8*i)) & 0xFF;
-
+  // Base38: 3 bytes become 5 characters, the last 2 bytes become 4
   char encoded[20] = {};
   int pos = 0;
-  for (int i = 0; i < 9; i += 3) {
-    uint32_t val = buf[i] | ((uint32_t)buf[i+1] << 8) | ((uint32_t)buf[i+2] << 16);
-    for (int j = 0; j < 5; j++) { encoded[pos++] = kBase38[val % 38]; val /= 38; }
+  for (int i = 0; i < 11; i += 3) {
+    uint32_t val = buf[i] | (static_cast<uint32_t>(buf[i + 1]) << 8);
+    if (i < 9) val |= static_cast<uint32_t>(buf[i + 2]) << 16;
+    for (int j = 0; j < (i < 9 ? 5 : 4); j++) {
+      encoded[pos++] = kBase38[val % 38];
+      val /= 38;
+    }
   }
-  uint32_t val = buf[9] | ((uint32_t)buf[10] << 8);
-  for (int j = 0; j < 3; j++) { encoded[pos++] = kBase38[val % 38]; val /= 38; }
-  encoded[pos] = '\0';
 
   snprintf(out, outLen, "MT:%s", encoded);
 }
