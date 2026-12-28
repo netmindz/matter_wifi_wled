@@ -66,57 +66,151 @@ struct EndpointInfo {
 };
 static EndpointInfo endpoints[MAX_LIGHTS] = {};
 
-// ── MAC-to-endpoint-ID registry ─────────────────────────────────────────────
-// We persist a mapping of WLED device MAC → Matter endpoint ID in a dedicated
-// NVS namespace ("mtwled_epmap").  On first boot for a given MAC, we use
-// esp_matter::endpoint::bridged_node::create() which auto-assigns an ID, then
-// save it.  On subsequent boots, we use bridged_node::resume() with the saved
-// ID so that Matter controllers recognise the device as the same one.
+// ── Lights in use ───────────────────────────────────────────────────────────
+// The list of lights can be edited in the web UI at any time, but Matter only
+// takes it over at the next start. Until then everything keeps working with the
+// list we started with, so that no command ends up at the wrong light.
+static LightConfig activeLights[MAX_LIGHTS] = {};
+static uint8_t activeLightCount = 0;
+
+uint8_t matterGetLightCount() {
+  return activeLightCount;
+}
+
+const LightConfig* matterGetLights() {
+  return activeLights;
+}
+
+int matterFindLight(const LightConfig& cfg) {
+  for (uint8_t i = 0; i < activeLightCount; i++) {
+    const LightConfig& a = activeLights[i];
+    bool same = (cfg.mac[0] != '\0' && a.mac[0] != '\0')
+                    ? strcmp(cfg.mac, a.mac) == 0
+                    : strcmp(cfg.wledHost, a.wledHost) == 0 && cfg.wledPort == a.wledPort;
+    if (same) return i;
+  }
+  return -1;
+}
+
+// ── Endpoint ID registry ────────────────────────────────────────────────────
+// Controllers such as Alexa only know a light by its endpoint ID. Each light
+// therefore keeps its ID forever, also when the list is reordered, and the ID of
+// a removed light is never given to another one. A light that comes back gets
+// its old ID again. Only a Matter reset, which unpairs everything, clears this.
 //
-// NVS key format: MAC with colons stripped, e.g. "AABBCCDDEEFF" (12 chars).
-// NVS value: uint16_t endpoint ID.
+// Stored in the NVS namespace "mtwled_epmap", value = uint16_t endpoint ID.
+// Key = MAC address without colons, e.g. "aabbccddeeff". Lights that were added
+// by hand have no MAC address and use a hash of host and port: "h1234abcd".
 
 static const char *EP_MAP_NS = "mtwled_epmap";
+static constexpr size_t EP_KEY_LEN = 16;
 
-// Look up a previously-assigned endpoint ID for a MAC address.
-// Returns the endpoint ID, or 0 if not found.
-static uint16_t epMapLoad(const char *mac) {
-  if (!mac || mac[0] == '\0') return 0;
-
-  // Build NVS key: strip colons from MAC
-  char key[13] = {};
+static bool epMapMacKey(const LightConfig &cfg, char key[EP_KEY_LEN]) {
   int k = 0;
-  for (int i = 0; mac[i] != '\0' && k < 12; i++) {
-    if (mac[i] != ':') key[k++] = mac[i];
+  for (int i = 0; cfg.mac[i] != '\0' && k < 12; i++) {
+    if (cfg.mac[i] != ':') key[k++] = cfg.mac[i];
   }
   key[k] = '\0';
-  if (k == 0) return 0;
+  return k > 0;
+}
 
+static void epMapHostKey(const LightConfig &cfg, char key[EP_KEY_LEN]) {
+  uint32_t hash = 2166136261u;  // FNV-1a
+  for (const char *c = cfg.wledHost; *c; c++) {
+    hash = (hash ^ static_cast<uint8_t>(*c)) * 16777619u;
+  }
+  hash = (hash ^ (cfg.wledPort & 0xFF)) * 16777619u;
+  hash = (hash ^ (cfg.wledPort >> 8)) * 16777619u;
+  snprintf(key, EP_KEY_LEN, "h%08lx", static_cast<unsigned long>(hash));
+}
+
+// Returns the stored endpoint ID, or 0 if there is none
+static uint16_t epMapLoad(const char *key) {
   nvs_handle_t h;
   if (nvs_open(EP_MAP_NS, NVS_READONLY, &h) != ESP_OK) return 0;
   uint16_t epId = 0;
-  nvs_get_u16(h, key, &epId);
+  if (nvs_get_u16(h, key, &epId) != ESP_OK) epId = 0;
   nvs_close(h);
   return epId;
 }
 
-// Save an endpoint ID for a MAC address.
-static void epMapSave(const char *mac, uint16_t epId) {
-  if (!mac || mac[0] == '\0') return;
-
-  char key[13] = {};
-  int k = 0;
-  for (int i = 0; mac[i] != '\0' && k < 12; i++) {
-    if (mac[i] != ':') key[k++] = mac[i];
-  }
-  key[k] = '\0';
-  if (k == 0) return;
-
+// Stores an endpoint ID, or forgets the key if epId is 0
+static void epMapSave(const char *key, uint16_t epId) {
   nvs_handle_t h;
-  if (nvs_open(EP_MAP_NS, NVS_READWRITE, &h) != ESP_OK) return;
-  nvs_set_u16(h, key, epId);
+  if (nvs_open(EP_MAP_NS, NVS_READWRITE, &h) != ESP_OK) {
+    ESP_LOGE("Matter", "Cannot save endpoint ID %u", epId);
+    return;
+  }
+  esp_err_t err = (epId != 0) ? nvs_set_u16(h, key, epId) : nvs_erase_key(h, key);
+  if (err != ESP_OK) ESP_LOGE("Matter", "Cannot save endpoint ID %u (0x%x)", epId, err);
   nvs_commit(h);
   nvs_close(h);
+}
+
+// Highest endpoint ID ever given to a light, including removed ones
+static uint16_t epMapHighest() {
+  uint16_t highest = 0;
+  nvs_iterator_t it = nullptr;
+  esp_err_t err = nvs_entry_find(NVS_DEFAULT_PART_NAME, EP_MAP_NS, NVS_TYPE_U16, &it);
+  while (err == ESP_OK) {
+    nvs_entry_info_t info;
+    nvs_entry_info(it, &info);
+    highest = max(highest, epMapLoad(info.key));
+    err = nvs_entry_next(&it);
+  }
+  nvs_release_iterator(it);
+  return highest;
+}
+
+// Look up or assign the endpoint ID of every light. Returns the first free ID.
+static uint16_t assignEndpointIds(uint16_t ids[MAX_LIGHTS], uint16_t firstId) {
+  uint16_t nextId = max(static_cast<uint16_t>(epMapHighest() + 1), firstId);
+
+  for (uint8_t i = 0; i < activeLightCount; i++) {
+    char macKey[EP_KEY_LEN], hostKey[EP_KEY_LEN];
+    bool hasMac = epMapMacKey(activeLights[i], macKey);
+    epMapHostKey(activeLights[i], hostKey);
+    const char *key = hasMac ? macKey : hostKey;
+
+    ids[i] = epMapLoad(key);
+    if (ids[i] == 0 && hasMac) {
+      // Was this light added by hand before, when its MAC was not known yet?
+      ids[i] = epMapLoad(hostKey);
+      if (ids[i] != 0) {
+        epMapSave(macKey, ids[i]);
+        epMapSave(hostKey, 0);
+      }
+    }
+
+    bool duplicate = false;  // the same device is in the list twice
+    for (uint8_t j = 0; j < i; j++) duplicate |= (ids[i] != 0 && ids[j] == ids[i]);
+
+    if (duplicate) {
+      ids[i] = nextId++;  // not stored, the first one keeps the entry
+    } else if (ids[i] < firstId) {
+      ids[i] = nextId++;
+      epMapSave(key, ids[i]);
+      ESP_LOGI("Matter", "New light '%s' gets endpoint ID %u", activeLights[i].name, ids[i]);
+    }
+  }
+  return nextId;
+}
+
+// esp_matter only lets us choose an ID below its counter of used IDs. It loads
+// that counter from flash when Matter starts, which is after we need it, and has
+// no function to set it. (Adding the lights after the start is no option: Matter
+// then reserves no room for group memberships.) So set the counter directly.
+// This is the layout of _node_t in esp_matter_core.cpp; the check makes sure
+// that it still matches, should the pinned esp_matter version ever change.
+static bool allowEndpointIdsBelow(uint16_t nextId, uint16_t lastCreatedId) {
+  struct NodeLayout {
+    void    *endpointList;
+    uint16_t minUnusedEndpointId;
+  };
+  NodeLayout *layout = reinterpret_cast<NodeLayout *>(mNode);
+  if (layout->minUnusedEndpointId != lastCreatedId + 1) return false;
+  layout->minUnusedEndpointId = max(nextId, layout->minUnusedEndpointId);
+  return true;
 }
 
 // Light states (written by Matter callbacks, read by main loop for WLED output)
@@ -159,7 +253,7 @@ static volatile bool mFactoryResetPending = false;
 
 // ── Helpers: endpoint ID to light index ─────────────────────────────────────
 static int endpointIdToIndex(uint16_t endpointId) {
-  uint8_t count = configStore.getLightCount();
+  uint8_t count = activeLightCount;
   for (uint8_t i = 0; i < count; i++) {
     if (endpoints[i].endpointId == endpointId) return i;
   }
@@ -168,8 +262,8 @@ static int endpointIdToIndex(uint16_t endpointId) {
 
 // ── RGB-to-RGBW decomposition ───────────────────────────────────────────────
 static void decomposeRGBW(int idx, uint8_t &r, uint8_t &g, uint8_t &b, uint8_t &w) {
-  if (idx >= 0 && idx < configStore.getLightCount() &&
-      configStore.getLight(idx).type == LIGHT_TYPE_RGBW) {
+  if (idx >= 0 && idx < activeLightCount &&
+      activeLights[idx].type == LIGHT_TYPE_RGBW) {
     w = min(r, min(g, b));
     r -= w;
     g -= w;
@@ -486,7 +580,7 @@ static void _eventCb(const ChipDeviceEvent *event, intptr_t arg)
 // ─────────────────────────────────────────────────────────────────────────────
 
 static void applyPending() {
-  uint8_t count = configStore.getLightCount();
+  uint8_t count = activeLightCount;
 
   for (uint8_t i = 0; i < count; i++) {
     PendingState &p = pendingStates[i];
@@ -560,7 +654,7 @@ static byte prevBri[MAX_LIGHTS] = {};
 static bool prevOn[MAX_LIGHTS] = {};
 
 static void syncToMatter() {
-  uint8_t count = configStore.getLightCount();
+  uint8_t count = activeLightCount;
   mSyncing = true;
 
   for (uint8_t i = 0; i < count; i++) {
@@ -726,7 +820,9 @@ static void doMatterFactoryReset() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 void matterSetup() {
-  uint8_t count = configStore.getLightCount();
+  activeLightCount = configStore.getLightCount();
+  for (uint8_t i = 0; i < activeLightCount; i++) activeLights[i] = configStore.getLight(i);
+  uint8_t count = activeLightCount;
 
   // If no lights configured, suppress Matter entirely.
   if (count == 0) {
@@ -788,63 +884,44 @@ void matterSetup() {
   uint16_t aggId = esp_matter::endpoint::get_id(mAggregator);
   ESP_LOGI("Matter", "Aggregator endpoint created (id=%d)", aggId);
 
+  uint16_t endpointIds[MAX_LIGHTS] = {};
+  uint16_t nextId = assignEndpointIds(endpointIds, aggId + 1);
+  if (!allowEndpointIdsBelow(nextId, aggId)) {
+    ESP_LOGE("Matter", "esp_matter has changed: lights may get other endpoint IDs");
+  }
+
   // 2. For each configured light, create a Bridged Node endpoint (device type
   //    0x0013) with an Extended Color Light composited on top.  Each bridged
   //    node carries its own bridged_device_basic_information cluster with a
   //    unique node_label — this is what gives each device its own name in
   //    Google Home, Apple Home, and Alexa.
   //
-  //    If the WLED device has a known MAC with a previously-assigned endpoint
-  //    ID, we use resume() to re-create at the same ID.  Otherwise we use
-  //    create() and save the newly-assigned ID for next time.
+  //    resume() creates an endpoint with an ID of our choice, create() takes
+  //    the next free one.
   for (uint8_t i = 0; i < count; i++) {
-    const LightConfig &cfg = configStore.getLight(i);
+    const LightConfig &cfg = activeLights[i];
 
-    // 2a. Create or resume the bridged_node endpoint
+    // create() checks this limit, resume() does not. The root node and the
+    // aggregator count too.
+    if (esp_matter::endpoint::get_count(mNode) >= CONFIG_ESP_MATTER_MAX_DYNAMIC_ENDPOINT_COUNT) {
+      ESP_LOGE("Matter", "Too many lights, '%s' is not available in Matter", cfg.name);
+      continue;
+    }
+
+    // 2a. Create the bridged_node endpoint with the light's own ID
     esp_matter::endpoint::bridged_node::config_t bridgedCfg;
     bridgedCfg.bridged_device_basic_information.reachable = true;
 
-    esp_matter::endpoint_t *ep = nullptr;
-    uint16_t savedEpId = epMapLoad(cfg.mac);
-
-    if (savedEpId != 0) {
-      // Known device — resume at the same endpoint ID
-      ep = esp_matter::endpoint::bridged_node::resume(
-          mNode, &bridgedCfg,
-          esp_matter::ENDPOINT_FLAG_BRIDGE,
-          savedEpId, nullptr);
-      if (ep) {
-        ESP_LOGI("Matter", "Resumed endpoint %d for MAC %s ('%s')",
-                 savedEpId, cfg.mac, cfg.name);
-      } else {
-        // resume() can fail if min_unused_endpoint_id was reset (e.g. after
-        // a Matter factory reset).  Fall through to create() below.
-        ESP_LOGW("Matter", "resume() failed for MAC %s ep=%d, falling back to create()",
-                 cfg.mac, savedEpId);
-      }
-    }
-
+    esp_matter::endpoint_t *ep = esp_matter::endpoint::bridged_node::resume(
+        mNode, &bridgedCfg, esp_matter::ENDPOINT_FLAG_BRIDGE, endpointIds[i], nullptr);
     if (!ep) {
-      // New device (or resume failed) — create with auto-assigned ID
+      ESP_LOGE("Matter", "Cannot use endpoint ID %u for '%s'", endpointIds[i], cfg.name);
       ep = esp_matter::endpoint::bridged_node::create(
-          mNode, &bridgedCfg,
-          esp_matter::ENDPOINT_FLAG_BRIDGE,
-          nullptr);
-      if (!ep) {
-        ESP_LOGE("Matter", "Bridged node %d creation failed", i);
-        continue;
-      }
-
-      // Save the newly-assigned endpoint ID keyed by MAC (if MAC is known)
-      uint16_t newEpId = esp_matter::endpoint::get_id(ep);
-      if (cfg.mac[0] != '\0') {
-        epMapSave(cfg.mac, newEpId);
-        ESP_LOGI("Matter", "Created endpoint %d for MAC %s ('%s') — saved to registry",
-                 newEpId, cfg.mac, cfg.name);
-      } else {
-        ESP_LOGW("Matter", "Created endpoint %d for '%s' — no MAC, cannot persist ID",
-                 newEpId, cfg.name);
-      }
+          mNode, &bridgedCfg, esp_matter::ENDPOINT_FLAG_BRIDGE, nullptr);
+    }
+    if (!ep) {
+      ESP_LOGE("Matter", "Bridged node %d creation failed", i);
+      continue;
     }
 
     // 2b. Set the aggregator as parent so the parts_list is populated correctly
@@ -899,12 +976,14 @@ void matterSetup() {
 
       // unique_id — must be unique per bridged device for controller dedup.
       //             Use MAC address if available (stable across reboots and
-      //             index changes), otherwise fall back to "wled-<index>-<name>".
+      //             index changes), otherwise its registry key.
       char uid[33] = {};
       if (cfg.mac[0] != '\0') {
         snprintf(uid, sizeof(uid), "wled-%s", cfg.mac);
       } else {
-        snprintf(uid, sizeof(uid), "wled-%d-%.24s", i, cfg.name);
+        char key[EP_KEY_LEN];
+        epMapHostKey(cfg, key);
+        snprintf(uid, sizeof(uid), "wled-%s", key);
       }
       esp_matter::cluster::bridged_device_basic_information::attribute::create_unique_id(
           bdbi, uid, strlen(uid));
@@ -986,6 +1065,10 @@ void matterReportState(uint8_t index, const LightState& state) {
 void matterReconfigure() {
   reconfigPending = true;
   ESP_LOGW("Matter", "Light config changed. Restart required for Matter to pick up changes.");
+}
+
+bool matterRestartNeeded() {
+  return reconfigPending;
 }
 
 uint16_t matterGetEndpointId(uint8_t index) {
