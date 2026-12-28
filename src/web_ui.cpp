@@ -219,6 +219,10 @@ static const char INDEX_HTML[] PROGMEM = R"rawliteral(
     <h3 style="color:#00d4ff">Lights</h3>
     <button class="btn btn-primary btn-sm" onclick="showAddLight()">+ Add Light</button>
   </div>
+  <div id="restartNotice" style="display:none;background:#8b5e00;border-radius:8px;padding:12px;margin-bottom:12px">
+    Changes are saved. They take effect after a restart.
+    <button class="btn btn-sm" style="background:#0f3460;margin-left:8px" onclick="restartDevice()">Restart Device</button>
+  </div>
   <div id="lightList">
     <div class="empty-state" id="loadingState">Loading configuration...</div>
   </div>
@@ -341,6 +345,7 @@ function applyStatus(s) {
   document.getElementById('matterStatus').textContent = s.matter || 'Unknown';
   isApMode = s.apMode || false;
   document.getElementById('wifiSetup').style.display = isApMode ? 'block' : 'none';
+  document.getElementById('restartNotice').style.display = s.restartNeeded ? 'block' : 'none';
 
   // Show pairing info when Matter is running
   const pairingCard = document.getElementById('pairingCard');
@@ -890,6 +895,19 @@ static esp_err_t handleRoot(httpd_req_t *req) {
   return httpd_resp_send(req, INDEX_HTML, strlen(INDEX_HTML));
 }
 
+// The page shows the edited list. Lights that were added since the last start
+// have no state and no endpoint yet.
+static const LightState& configuredLightState(uint8_t index) {
+  static const LightState unknown = {};
+  int active = matterFindLight(configStore.getLight(index));
+  return (active >= 0) ? matterGetLightState(active) : unknown;
+}
+
+static uint16_t configuredEndpointId(uint8_t index) {
+  int active = matterFindLight(configStore.getLight(index));
+  return (active >= 0) ? matterGetEndpointId(active) : 0;
+}
+
 // GET /api/status
 static esp_err_t handleStatus(httpd_req_t *req) {
   JsonDocument doc;
@@ -908,6 +926,7 @@ static esp_err_t handleStatus(httpd_req_t *req) {
   }
 
   doc["lightCount"] = configStore.getLightCount();
+  doc["restartNeeded"] = matterRestartNeeded();
 
   // Include pairing info if Matter is set up
   if (matterIsStarted()) {
@@ -931,11 +950,11 @@ static esp_err_t handleLightState(httpd_req_t *req) {
   JsonArray arr = doc["lights"].to<JsonArray>();
   uint8_t count = configStore.getLightCount();
   for (uint8_t i = 0; i < count; i++) {
-    const LightState& st = matterGetLightState(i);
+    const LightState& st = configuredLightState(i);
     JsonObject obj = arr.add<JsonObject>();
     obj["on"] = st.powerOn;
     obj["bri"] = st.brightness;
-    obj["epId"] = matterGetEndpointId(i);
+    obj["epId"] = configuredEndpointId(i);
     float briScale = st.powerOn ? (static_cast<float>(st.brightness) / 254.0f) : 0.0f;
     obj["r"] = static_cast<uint8_t>(st.red * briScale);
     obj["g"] = static_cast<uint8_t>(st.green * briScale);
@@ -1277,6 +1296,7 @@ struct StatusSnapshot {
   bool     matterStarted;
   bool     matterCommissioned;
   uint8_t  lightCount;
+  bool     restartNeeded;
 };
 
 // Compact light state snapshot for change detection (avoids full JSON compare)
@@ -1314,6 +1334,7 @@ static String buildStatusJson() {
   }
 
   doc["lightCount"] = configStore.getLightCount();
+  doc["restartNeeded"] = matterRestartNeeded();
 
   if (matterIsStarted()) {
     char code[13];
@@ -1336,11 +1357,11 @@ static String buildLightStateJson() {
   JsonArray arr = doc["lights"].to<JsonArray>();
   uint8_t count = configStore.getLightCount();
   for (uint8_t i = 0; i < count; i++) {
-    const LightState& st = matterGetLightState(i);
+    const LightState& st = configuredLightState(i);
     JsonObject obj = arr.add<JsonObject>();
     obj["on"] = st.powerOn;
     obj["bri"] = st.brightness;
-    obj["epId"] = matterGetEndpointId(i);
+    obj["epId"] = configuredEndpointId(i);
     float briScale = st.powerOn ? (static_cast<float>(st.brightness) / 254.0f) : 0.0f;
     obj["r"] = static_cast<uint8_t>(st.red * briScale);
     obj["g"] = static_cast<uint8_t>(st.green * briScale);
@@ -1362,6 +1383,7 @@ static StatusSnapshot takeStatusSnapshot() {
   s.matterStarted      = matterIsStarted();
   s.matterCommissioned = matterIsCommissioned();
   s.lightCount         = configStore.getLightCount();
+  s.restartNeeded      = matterRestartNeeded();
   return s;
 }
 
@@ -1370,12 +1392,13 @@ static bool statusChanged(const StatusSnapshot& a, const StatusSnapshot& b) {
       || a.apMode != b.apMode
       || a.matterStarted != b.matterStarted
       || a.matterCommissioned != b.matterCommissioned
-      || a.lightCount != b.lightCount;
+      || a.lightCount != b.lightCount
+      || a.restartNeeded != b.restartNeeded;
 }
 
 static void takeLightSnapshot(LightSnapshot* out, uint8_t count) {
   for (uint8_t i = 0; i < count; i++) {
-    const LightState& st = matterGetLightState(i);
+    const LightState& st = configuredLightState(i);
     float briScale = st.powerOn ? (static_cast<float>(st.brightness) / 254.0f) : 0.0f;
     out[i].powerOn    = st.powerOn;
     out[i].brightness = st.brightness;

@@ -20,7 +20,7 @@ Apple Home / Google Home / Alexa
 - **Matter-compatible** — works with Apple Home, Google Home, and Alexa
 - **Bridge architecture** — each WLED device gets its own name in smart home apps
 - **Stable endpoint IDs** — MAC-based persistence keeps devices stable across reboots
-- **Up to 16 WLED lights** — each exposed as an independent bridged endpoint
+- **Up to 14 WLED lights** — each exposed as an independent bridged endpoint
 - **Full color control** — hue/saturation, CIE XY, and color temperature (mireds)
 - **mDNS auto-discovery** — finds WLED devices on your network automatically
 - **Web configuration UI** — captive portal for WiFi setup, device management, live updates via SSE
@@ -93,7 +93,13 @@ Each bridged node carries a `bridged_device_basic_information` cluster (0x0039) 
 
 ### Endpoint ID Persistence
 
-Endpoint IDs are deterministic and stable across reboots. When a WLED device is first added, the Matter stack auto-assigns an endpoint ID via `bridged_node::create()`. The bridge saves a mapping of WLED MAC address to endpoint ID in the `mtwled_epmap` NVS namespace. On subsequent boots, `bridged_node::resume()` re-creates each endpoint at its saved ID, so Matter controllers recognise it as the same device. This prevents devices from appearing as "new" after a reboot or configuration change.
+Controllers only know a light by its endpoint ID, so every light keeps its ID forever: after a restart, when the list is reordered, and when other lights are added or removed. The ID of a removed light is not given to another one, and a light that is added again gets its old ID back.
+
+The bridge stores the IDs in the `mtwled_epmap` NVS namespace, by the device's MAC address. Lights that were added by hand have no MAC address and are stored by host and port, so they get a new ID when their address changes.
+
+At most 14 lights are available in Matter: esp_matter is configured for 16 endpoints, and the root node and the aggregator use two of them.
+
+Changes to the light list take effect at the next restart. Until then the bridge keeps working with the previous list, and the web page shows that a restart is needed.
 
 ### Source Files
 

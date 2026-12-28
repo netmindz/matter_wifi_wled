@@ -45,6 +45,17 @@ void matterReportState(uint8_t index, const LightState& state);
 // Signal that light config has changed (requires restart)
 void matterReconfigure();
 
+// True if the light config was changed since the last start
+bool matterRestartNeeded();
+
+// The lights Matter is working with: the list as it was at the last start. All
+// indexes in this file refer to it, not to the list that is being edited.
+uint8_t matterGetLightCount();
+const LightConfig* matterGetLights();
+
+// Find a light of the edited list among them. Returns its index, or -1.
+int matterFindLight(const LightConfig& cfg);
+
 // Get the 11-digit manual pairing code for a light endpoint
 void matterGetPairingCode(char* out, size_t outLen);
 
