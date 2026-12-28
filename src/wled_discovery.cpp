@@ -28,6 +28,8 @@
 #include <esp_http_client.h>
 #include <esp_netif.h>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <esp_log.h>
 
 static const char* TAG = "Discovery";
@@ -78,15 +80,16 @@ static bool queryWledInfo(const char* host, uint16_t port, WledDeviceInfo& info)
     snprintf(url, sizeof(url), "http://%s/json/info", host);
   }
 
-  // Allocate response buffer on stack
-  char responseBuf[RESPONSE_BUF_SIZE];
+  // Not on the stack: this runs in the web server task, which has only 8 KB
+  std::unique_ptr<char[]> responseBuf(new (std::nothrow) char[RESPONSE_BUF_SIZE]);
+  if (!responseBuf) return false;
   responseBuf[0] = '\0';
 
   struct HttpBuf {
     char* buf;
     int   len;
     int   capacity;
-  } httpBuf = { responseBuf, 0, RESPONSE_BUF_SIZE };
+  } httpBuf = { responseBuf.get(), 0, RESPONSE_BUF_SIZE };
 
   esp_http_client_config_t config = {};
   config.url = url;
@@ -111,7 +114,7 @@ static bool queryWledInfo(const char* host, uint16_t port, WledDeviceInfo& info)
 
   // Parse JSON response
   JsonDocument doc;
-  DeserializationError jsonErr = deserializeJson(doc, responseBuf, httpBuf.len);
+  DeserializationError jsonErr = deserializeJson(doc, responseBuf.get(), httpBuf.len);
   if (jsonErr) {
     ESP_LOGW(TAG, "JSON parse error from %s: %s", host, jsonErr.c_str());
     return false;
@@ -238,7 +241,7 @@ int wledDiscover(std::vector<WledDeviceInfo>& results, uint32_t timeoutMs) {
     uint16_t port;
   };
   static const int MAX_DEVICES = 20;
-  MdnsDevice found[MAX_DEVICES];
+  std::vector<MdnsDevice> found(MAX_DEVICES);  // 4 KB, too much for the stack
   int foundCount = 0;
 
   for (int pass = 0; pass < NUM_PASSES; pass++) {
